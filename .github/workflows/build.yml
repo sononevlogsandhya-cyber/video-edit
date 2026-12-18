@@ -1,0 +1,104 @@
+name: Build Video Edit APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      GGML_NATIVE: "OFF"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Join and unzip project
+        run: |
+          cat videoedit-part*.bin > project.zip
+          unzip -q project.zip
+          rm -f project.zip videoedit-part*.bin
+          chmod +x android-native/gradlew android-native/build-rust.sh src/scripts/*.sh
+
+      - name: Pinned Rust version
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' src/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: aarch64-linux-android
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
+
+      - name: Android SDK packages
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: FFmpeg (cache)
+        id: ffmpeg
+        uses: actions/cache/restore@v4
+        with:
+          path: src/vendor/ffmpeg/aarch64-linux-android
+          key: ffmpeg-aarch64-${{ hashFiles('src/scripts/ffmpeg-mobile.sh') }}
+
+      - name: FFmpeg build
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: src/scripts/ffmpeg-mobile.sh aarch64-linux-android
+
+      - name: FFmpeg (save cache)
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: src/vendor/ffmpeg/aarch64-linux-android
+          key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
+
+      - name: Android libraries
+        run: src/scripts/android-libs.sh aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+          key: aarch64
+
+      - name: Swap for the linker's peak memory
+        run: |
+          sudo fallocate -l 12G /mnt/build.swap
+          sudo chmod 600 /mnt/build.swap
+          sudo mkswap /mnt/build.swap > /dev/null
+          sudo swapon /mnt/build.swap
+          free -h
+          df -h / /mnt
+
+      - name: Build engine and APK
+        run: |
+          set -o pipefail
+          {
+            android-native/build-rust.sh release aarch64-linux-android
+            cd android-native
+            ./gradlew --no-daemon assembleRelease -Pabis=arm64-v8a
+          } 2>&1 | tee build.log
+          ls -l android-native/app/build/outputs/apk/release/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoEdit-apk
+          path: android-native/app/build/outputs/apk/release/*.apk
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: build.log
